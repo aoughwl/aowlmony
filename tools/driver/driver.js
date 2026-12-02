@@ -1,5 +1,9 @@
 // End-to-end build with the aowl tools only: parse -> sem -> lower -> dce -> C -> cc -> link.
 // Usage: node driver.js <main.nim> --cwd DIR --lib DIR --nc DIR [--exe NAME] [--define X,Y]
+//        [--bits 64|32] [--os linux|windows] [--lower-only]
+//   --bits 32 lowers for a 32-bit target (default 64); --os names the target OS (default: the host's);
+//   --lower-only stops after the lowered IR (<nc>/<main>/*.c.nif): no C emit, compile or link. A 32-bit
+//   build needs it unless the C compiler and flags given through the environment target 32 bits.
 //        [--tools-dir DIR]  (DIR holding aowlparser/aowlsem/aowlhexer/aowlc; default: sibling checkouts)
 // No call is made to the previous stack's driver or tools.
 const fs = require("fs"), path = require("path"), cp = require("child_process");
@@ -22,10 +26,17 @@ const extraPaths = (arg("path", "") || "").split(",").filter(Boolean).map(p => p
 const userDefines = ["aowlmony", ...(arg("define", "") || "").split(",").filter(Boolean)];   // -d: symbols for every module
 // `nimony` stays defined: aowlsem seeds it (library sources gate imports on it), and the graph must agree with the checker or a guarded import is never built.
 const IS_WIN = process.platform === "win32";
+const BITS = arg("bits", "64");
+if (BITS !== "64" && BITS !== "32") { console.error("driver: --bits must be 64 or 32, not " + BITS); process.exit(2); }
+const TARGET_OS = arg("os", IS_WIN ? "windows" : "linux").toLowerCase();
+if (TARGET_OS !== "linux" && TARGET_OS !== "windows") { console.error("driver: --os must be linux or windows, not " + TARGET_OS); process.exit(2); }
+const LOWER_ONLY = process.argv.includes("--lower-only");
+// The target flags are only passed to sem when they differ from the host's 64-bit default.
+const SEM_TARGET = [...(BITS !== "64" ? ["--bits:" + BITS] : []), ...(process.argv.includes("--os") ? ["--os:" + TARGET_OS] : [])];
 // the symbols Nim defines for the host target: the import scan (graph.js) has to agree with aowlsem's own `defined()`
 // or an `import` inside `when defined(posix):` (std/times, os, dirs, monotimes ...) is never scanned and brings nothing in.
-const HOST_DEFINES = IS_WIN ? ["windows", "mswindows", "x86_64", "amd64", "cpu64", "littleendian"]
-  : ["linux", "posix", "unix", "x86_64", "amd64", "cpu64", "littleendian"];
+const HOST_DEFINES = TARGET_OS === "windows" ? ["windows", "mswindows", "x86_64", "amd64", "cpu" + BITS, "littleendian"]
+  : ["linux", "posix", "unix", "x86_64", "amd64", "cpu" + BITS, "littleendian"];
 const defines = new Set([...HOST_DEFINES, "nimony", ...userDefines]);
 const T = path.resolve(arg("tools-dir", path.join(__dirname, "..", "..", "..")));
 const tools = {
@@ -60,7 +71,7 @@ function ensure(file, name) {
 }
 
 (async () => {
-  fs.writeFileSync(path.join(nc, "cachedconfigfile.txt"), `--base:${cwd} -d:aowlmony --bits:64 --cpu:amd64 --os:${process.platform === "win32" ? "Windows" : "Linux"} ${main}\n`);
+  fs.writeFileSync(path.join(nc, "cachedconfigfile.txt"), `--base:${cwd} -d:aowlmony --bits:${BITS} --cpu:amd64 --os:${TARGET_OS === "windows" ? "Windows" : "Linux"} ${main}\n`);
   // ---- phase 1: parse + sem
   const p1 = generate({ main, cwd, lib, nc, defines, ensure, paths: extraPaths });
   const nodes1 = p1.nodes.filter(n => n.tool === "nimsem").map(n => {
@@ -70,10 +81,10 @@ function ensure(file, name) {
       // the root's nimsem (AOWL_SEM=<aowlmony root>\bin\nimsem.exe): options first, then `m [--isSystem|--isMain] <p.nif>`;
       // it writes <name>.s.nif and <name>.s.idx.nif beside the input. It resolves .aowl modules, which aowlsem does not yet.
       const flags = n.args.includes("--isSystem") ? ["--isSystem"] : isMain ? ["--isMain"] : [];
-      const argv = [tools.sem, "--base:" + cwd, "--nimcache:" + nc, "-p:" + lib, ...extraPaths.map(p => "-p:" + p), ...userDefines.map(x => "-d:" + x), "m", ...flags, pnif];
+      const argv = [tools.sem, "--base:" + cwd, "--nimcache:" + nc, "-p:" + lib, ...extraPaths.map(p => "-p:" + p), ...userDefines.map(x => "-d:" + x), ...SEM_TARGET, "m", ...flags, pnif];
       return { ...n, argv, cwd };
     }
-    const argv = [tools.sem, "m", pnif, n.outputs[0], "--base:" + cwd, "--nimcache:" + nc, "-p:" + lib, ...extraPaths.map(p => "-p:" + p), ...userDefines.map(x => "-d:" + x)];
+    const argv = [tools.sem, "m", pnif, n.outputs[0], "--base:" + cwd, "--nimcache:" + nc, "-p:" + lib, ...extraPaths.map(p => "-p:" + p), ...userDefines.map(x => "-d:" + x), ...SEM_TARGET];
     if (n.args.includes("--isSystem")) argv.push("--noSystem");
     if (isMain) argv.push("--ismain");   // `when isMainModule` of the program's main module
     return { ...n, argv, cwd };
@@ -89,7 +100,7 @@ function ensure(file, name) {
   const staticInc = path.join(lib, "..", "vendor", "mimalloc", "include");
   const staticObj = path.join(nc, "static.o");
   const p2 = generateFinal(p1, { nc, exeName, staticC, staticInclude: staticInc, staticObj, base: cwd });
-  const H = ["--bits:64", "--cpu:le"];
+  const H = ["--bits:" + BITS, "--cpu:le"];
   // aowlc resolves foreign symbols (module inits, imported procs and types) by reading the
   // sibling .c.nif files, so a module's C emit must wait for every module's .c.nif.
   const allCnif = p2.nodes.filter(n => n.tool === "dceEmit").map(n => n.outputs[0]);
@@ -107,9 +118,11 @@ function ensure(file, name) {
     }
     return { ...n, argv, cwd };
   });
-  say(`phase 2: ${nodes2.length} nodes`);
-  res = await runGraph(nodes2, { jobs: 4, log: say });
+  const todo = LOWER_ONLY ? nodes2.filter(n => n.argv[0] === tools.hexer) : nodes2;
+  say(`phase 2: ${todo.length} nodes`);
+  res = await runGraph(todo, { jobs: 4, log: say });
   if (!res.ok) return fail("phase 2", res);
+  if (LOWER_ONLY) { console.log("lowered", mainDir); return; }
   console.log("built", path.join(mainDir, exeName));
 
   function fail(where, r) {

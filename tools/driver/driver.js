@@ -52,6 +52,11 @@ const parsed = new Set();
 function ensure(file, name) {
   if (parsed.has(name)) return;
   const pnif = path.join(nc, name + ".p.nif");
+  // Up to date (parsed after the source and the parser last changed, sidecar present):
+  // leave it alone, so its mtime does not make every downstream sem/hexer node stale.
+  const mt = p => { try { return fs.statSync(p).mtimeMs; } catch { return -1; } };
+  const depsF = path.join(nc, name + ".p.deps.nif");
+  if (mt(pnif) > Math.max(mt(file), mt(tools.parser)) && mt(depsF) >= mt(pnif) - 5000) { parsed.add(name); return; }
   const r = cp.spawnSync(tools.parser, ["p", file, pnif], { cwd, encoding: "utf8" });
   if (r.status !== 0 || !fs.existsSync(pnif)) throw new Error(`parse failed for ${file}\n${r.stdout}${r.stderr}`);
   const deps = extract(fs.readFileSync(pnif, "latin1"));
@@ -60,7 +65,12 @@ function ensure(file, name) {
 }
 
 (async () => {
-  fs.writeFileSync(path.join(nc, "cachedconfigfile.txt"), `--base:${cwd} -d:aowlmony --bits:64 --cpu:amd64 --os:${process.platform === "win32" ? "Windows" : "Linux"} ${main}\n`);
+  { // only rewrite when the content changed: its mtime is an input of every sem node
+    const cfgP = path.join(nc, "cachedconfigfile.txt");
+    const cfgT = `--base:${cwd} -d:aowlmony --bits:64 --cpu:amd64 --os:${process.platform === "win32" ? "Windows" : "Linux"} ${main}\n`;
+    let cur = null; try { cur = fs.readFileSync(cfgP, "utf8"); } catch {}
+    if (cur !== cfgT) fs.writeFileSync(cfgP, cfgT);
+  }
   // ---- phase 1: parse + sem
   const p1 = generate({ main, cwd, lib, nc, defines, ensure, paths: extraPaths });
   const nodes1 = p1.nodes.filter(n => n.tool === "nimsem").map(n => {

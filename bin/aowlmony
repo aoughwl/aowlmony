@@ -1078,6 +1078,12 @@ function compile(nimFile, o, t) {
 }
 
 function runTool(bin, args, opts = {}) {
+  // aowlsuggest hardcodes a Windows parser path: hand it the real one.
+  if (/aowlsuggest/.test(path.basename(bin)) && !process.env.AOWLPARSER && !opts.env) {
+    let pp = path.join(path.dirname(bin), "aowlparser");
+    if (!fs.existsSync(pp)) { try { pp = path.join(path.dirname(fs.realpathSync(process.argv[1])), "aowlparser"); } catch (_) {} }
+    if (fs.existsSync(pp)) opts = Object.assign({ env: Object.assign({}, process.env, { AOWLPARSER: pp }) }, opts);
+  }
   return cp.spawnSync(bin, args, Object.assign({ stdio: "inherit" }, opts));
 }
 
@@ -1944,7 +1950,36 @@ function main() {
     if (cmd === "fix") extra.push(process.argv.includes("--dry-run") ? "--dry-run" : "--write");
     for (const a of process.argv.slice(2)) if (/^--(format:|style:|pedantic|stats|quiet|color)/.test(a)) extra.push(a);
     const r = runTool(t.aowlsuggest, [cmd, f, ...extra]);
-    process.exit(r.status == null ? 0 : r.status);
+    if (cmd !== "check") process.exit(r.status == null ? 0 : r.status);
+    // `check` = syntax lint + semantic check (parse+sem, no codegen), so editors
+    // see undeclared names, type errors, missing imports. Sem errors are
+    // re-printed as `path(line, col) Error: [CODE] message` (the LSP's format).
+    let rc = r.status == null ? 0 : r.status;
+    // parser diagnostics (unclosed brackets, unterminated strings, ...): the
+    // parser recovers and exits 0, so its errors only show on stderr.
+    let synErr = false;
+    if (t.nifparser && fs.existsSync(t.nifparser)) {
+      const pr = cp.spawnSync(t.nifparser, ["p", f, "-"], { encoding: "utf8", maxBuffer: 1 << 28 });
+      const pre = /^([^\n]*?):(\d+):(\d+): (error|warning)\[([\w-]+)\]: ([^\n]*)/gm;
+      let pm;
+      while ((pm = pre.exec(pr.stderr || ""))) {
+        const p = path.resolve(path.dirname(path.resolve(f)), pm[1]);
+        console.log(`${p}(${pm[2]}, ${pm[3]}) ${pm[4] === "error" ? "Error" : "Warning"}: [${pm[5]}] ${pm[6]}`);
+        if (pm[4] === "error") { synErr = true; rc = rc || 1; }
+      }
+    }
+    if (synErr) process.exit(rc);
+    const sr = cp.spawnSync(process.execPath, [process.argv[1], "sem", ...process.argv.slice(3)],
+      { encoding: "utf8", env: { ...process.env, NO_COLOR: "1" } });
+    const txt = ((sr.stdout || "") + "\n" + (sr.stderr || "")).replace(/\x1b\[[0-9;]*m/g, "");
+    const re = /(error|warning)\[(\w+)\]: ([^\n]*)\n\s*--> ([^\n]*?):(\d+):(\d+)/g;
+    let m;
+    while ((m = re.exec(txt))) {
+      const p = path.isAbsolute(m[4]) ? m[4] : path.resolve(path.dirname(path.resolve(f)), m[4]);
+      console.log(`${p}(${m[5]}, ${m[6]}) ${m[1] === "error" ? "Error" : "Warning"}: [${m[2]}] ${m[3]}`);
+      if (m[1] === "error") rc = rc || 1;
+    }
+    process.exit(rc);
   }
 
   // eval: the friendliest "just run it" — a FILE (like interp), inline `-e CODE`,
